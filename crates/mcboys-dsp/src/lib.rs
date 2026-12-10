@@ -19,14 +19,14 @@ mod wasm_alloc {
     use core::cell::UnsafeCell;
     use core::panic::PanicInfo;
 
-    const BLOCK_SIZE: usize = 512;
-    const NUM_BLOCKS: usize = 1024; // 512 KiB pre-sized reusable block bitmap pool
+    const BLOCK_SIZE: usize = 1024;
+    const NUM_BLOCKS: usize = 512; // 512 KiB pre-sized reusable block bitmap pool
     const _: () = assert!(
         core::mem::size_of::<super::McBoysRack>() <= BLOCK_SIZE,
         "McBoysRack header exceeded one slab block"
     );
     const _: () = assert!(
-        (super::PITCH_BUF_LEN * 4 + super::COMB_BUF_LEN * 4 + 4096) < BLOCK_SIZE * 256,
+        (super::PITCH_BUF_LEN * 4 + super::COMB_BUF_LEN * 4 + 4096) < BLOCK_SIZE * 128,
         "DSP ring buffers exceed pre-sized pool budget"
     );
 
@@ -49,11 +49,11 @@ mod wasm_alloc {
 
     impl BitmapAlloc {
         #[inline]
-        fn is_used(map: &[u64; 16], idx: usize) -> bool {
+        fn is_used(map: &[u64], idx: usize) -> bool {
             (map[idx >> 6] & (1u64 << (idx & 63))) != 0
         }
         #[inline]
-        fn set_used(map: &mut [u64; 16], idx: usize, v: bool) {
+        fn set_used(map: &mut [u64], idx: usize, v: bool) {
             if v {
                 map[idx >> 6] |= 1u64 << (idx & 63);
             } else {
@@ -96,11 +96,14 @@ mod wasm_alloc {
         }
     }
 
-    static IO_BUF: UnsafeCell<[f32; 4096]> = UnsafeCell::new([0.0; 4096]);
+    struct SyncIoBuf(UnsafeCell<[f32; 4096]>);
+    unsafe impl Sync for SyncIoBuf {}
+
+    static IO_BUF: SyncIoBuf = SyncIoBuf(UnsafeCell::new([0.0; 4096]));
 
     pub unsafe fn static_io_ptr(len: usize) -> *mut f32 {
         if len <= 4096 {
-            (*IO_BUF.get()).as_mut_ptr()
+            (*IO_BUF.0.get()).as_mut_ptr()
         } else {
             core::ptr::null_mut()
         }
@@ -699,6 +702,7 @@ mod tests {
             assert!((pk_a - pk_b).abs() < 1e-5);
             assert!(pk_a >= min_peak, "Preset {idx} peak {pk_a} < {min_peak}");
         }
+        assert!(core::mem::size_of::<McBoysRack>() <= 1024, "size={}", core::mem::size_of::<McBoysRack>());
     }
 
     #[test]
