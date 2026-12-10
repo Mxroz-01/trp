@@ -227,4 +227,8 @@ jobs:
               assert any("ic_launcher" in n for n in names), f"Missing ic_launcher in {apk}"
           PYEOF
 
-      - name: Optional Signed Release APK (when ANDROID_KEYSTORE_BASE64 secret is set
+      - name: Upload Android APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: MCBoysMic-Mobile-APK
+          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
