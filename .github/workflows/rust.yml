@@ -1,0 +1,257 @@
+name: Build TRP / MC BOYS MIC Mobile APK + WASM
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  test-dsp:
+    name: DSP Unit, Param Table & WASM Golden Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Rust (host + wasm32)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Run DSP std & no_std unit + golden tests
+        run: |
+          cargo test -p mcboys-dsp -- --nocapture
+          cargo test -p mcboys-dsp --no-default-features -- --nocapture
+
+      - name: Build & verify mcboys_dsp.wasm in Node WebAssembly
+        run: |
+          cargo build -p mcboys-dsp --no-default-features --target wasm32-unknown-unknown --release
+          node - << 'NODEEOF'
+          const fs = require('fs');
+          const wasm = fs.readFileSync('target/wasm32-unknown-unknown/release/mcboys_dsp.wasm');
+          WebAssembly.instantiate(wasm).then(({ instance }) => {
+            const w = instance.exports;
+            for (const [preset, minPeak] of [[0, 2.0], [1, 3.0], [5, 8.0]]) {
+              const r = w.dsp_new(48000);
+              const ptr = w.dsp_alloc(128);
+              if (!r || !ptr) throw new Error('null ptr from wasm allocator');
+              w.dsp_apply_preset(r, preset);
+              let rng = 0xDEADBEEF >>> 0;
+              let pk = 0;
+              const view = () => new Float32Array(w.memory.buffer, ptr, 128);
+              for (let b = 0; b < 32; b++) {
+                const v = view();
+                for (let i = 0; i < 128; i++) {
+                  const idx = b * 128 + i;
+                  rng ^= (rng << 13) >>> 0; rng ^= (rng >>> 17) >>> 0; rng ^= (rng << 5) >>> 0;
+                  const n = ((rng & 0xFFFF) / 32768.0 - 1.0) * 0.05;
+                  const s = Math.sin(2 * Math.PI * 1000 * idx / 48000) * 0.25;
+                  v[i] = s + n;
+                }
+                pk = w.dsp_process(r, ptr, 128);
+              }
+              if (!Number.isFinite(pk) || pk < minPeak) {
+                throw new Error(`WASM preset ${preset} peak ${pk} < ${minPeak}`);
+              }
+              w.dsp_free(r);
+            }
+            console.log('WASM golden parity check passed');
+          });
+          NODEEOF
+
+  build-android-tauri:
+    name: Build Tauri 2 Android APK + WASM Worklet
+    needs: test-dsp
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Rust (Android + wasm32)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,wasm32-unknown-unknown
+
+      - name: Setup Java 17 & Android NDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-34 build-tools;34.0.0 ndk;26.3.11579264"
+
+      - name: Cache Gradle & Rust dependencies
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build pure-Rust mcboys_dsp.wasm for Discord AudioWorklet
+        run: |
+          cargo build -p mcboys-dsp --no-default-features --target wasm32-unknown-unknown --release
+          mkdir -p public/worklet
+          cp target/wasm32-unknown-unknown/release/mcboys_dsp.wasm public/worklet/mcboys_dsp.wasm
+
+      - name: Install Frontend & Tauri CLI
+        run: |
+          npm ci || npm install
+          cargo install tauri-cli --version "^2" --locked
+
+      - name: Init, Patch Android Project & Build Debug APK
+        run: |
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          NDK_DIR="$SDK_DIR/ndk/26.3.11579264"
+          if [ ! -d "$NDK_DIR" ]; then
+            NDK_DIR="$(ls -d "$SDK_DIR"/ndk/* 2>/dev/null | sort -V | tail -n 1)"
+          fi
+          export ANDROID_HOME="$SDK_DIR"
+          export ANDROID_SDK_ROOT="$SDK_DIR"
+          export NDK_HOME="$NDK_DIR"
+
+          npx tauri android init --ci
+          npx tauri icon src-tauri/icons/icon.png
+
+          LIBCPP_ARM64="$(find "$NDK_HOME" -path "*aarch64-linux-android/libc++_shared.so" | head -n 1)"
+          test -f "$LIBCPP_ARM64"
+          mkdir -p src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a
+          cp "$LIBCPP_ARM64" src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a/libc++_shared.so
+
+          cp -r android-shim/java/* src-tauri/gen/android/app/src/main/java/
+          mkdir -p src-tauri/gen/android/app/src/main/assets/worklet
+          cp public/worklet/mcboys-worklet.js public/worklet/mcboys_dsp.wasm src-tauri/gen/android/app/src/main/assets/worklet/
+          mkdir -p src-tauri/gen/android/app/src/main/res/drawable
+          cp public/assets/app_icon.png src-tauri/gen/android/app/src/main/res/drawable/trp_bubble_logo.png
+
+          python3 - << 'PYEOF'
+          import pathlib, re, shutil, xml.etree.ElementTree as ET
+
+          ET.register_namespace("android", "http://schemas.android.com/apk/res/android")
+          ET.register_namespace("tools", "http://schemas.android.com/tools")
+          ANDROID = "{http://schemas.android.com/apk/res/android}"
+
+          res_dir = pathlib.Path("src-tauri/gen/android/app/src/main/res")
+          icon_src = pathlib.Path("src-tauri/icons/icon.png")
+          for d in list(res_dir.glob("mipmap-*")) + list(res_dir.glob("drawable*")):
+            if "anydpi" in d.name:
+              shutil.rmtree(d, ignore_errors=True)
+            elif d.name.startswith("drawable"):
+              for f in d.glob("ic_launcher*"):
+                f.unlink(missing_ok=True)
+            elif d.name.startswith("mipmap-"):
+              for f in d.glob("*.webp"):
+                f.unlink(missing_ok=True)
+              for fname in ("ic_launcher.png", "ic_launcher_round.png", "ic_launcher_foreground.png"):
+                if not (d / fname).exists():
+                  shutil.copy2(icon_src, d / fname)
+
+          # Merge android-shim/AndroidManifest.overlay.xml cleanly per element
+          base_p = pathlib.Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
+          ov_p = pathlib.Path("android-shim/AndroidManifest.overlay.xml")
+          base_tree = ET.parse(base_p)
+          ov_tree = ET.parse(ov_p)
+          base_root = base_tree.getroot()
+          ov_root = ov_tree.getroot()
+
+          existing_perms = {
+            e.attrib.get(ANDROID + "name")
+            for e in base_root.findall("uses-permission")
+          }
+          for perm in ov_root.findall("uses-permission"):
+            if perm.attrib.get(ANDROID + "name") not in existing_perms:
+              base_root.insert(0, perm)
+
+          base_app = base_root.find("application")
+          ov_app = ov_root.find("application")
+          base_app.set(ANDROID + "icon", "@mipmap/ic_launcher")
+          base_app.set(ANDROID + "roundIcon", "@mipmap/ic_launcher_round")
+          base_app.set(ANDROID + "extractNativeLibs", "true")
+
+          for tag in ("service", "activity"):
+            existing_names = {
+              e.attrib.get(ANDROID + "name"): e for e in base_app.findall(tag)
+            }
+            for item in ov_app.findall(tag):
+              nm = item.attrib.get(ANDROID + "name")
+              if nm in existing_names:
+                base_app.remove(existing_names[nm])
+              base_app.append(item)
+
+          ET.indent(base_tree, space="    ")
+          base_tree.write(base_p, encoding="utf-8", xml_declaration=True)
+
+          # Patch build.gradle.kts with androidx.webkit + core-ktx
+          gradle_p = pathlib.Path("src-tauri/gen/android/app/build.gradle.kts")
+          gtxt = gradle_p.read_text()
+          for dep in [
+            'implementation("androidx.webkit:webkit:1.11.0")',
+            'implementation("androidx.core:core-ktx:1.13.1")',
+          ]:
+            if dep not in gtxt:
+              gtxt = re.sub(r'(dependencies\s*\{)', r'\1\n    ' + dep, gtxt, count=1)
+            assert dep in gtxt, f"Failed to inject {dep} into build.gradle.kts"
+          gradle_p.write_text(gtxt)
+
+          # Patch strings.xml app_name
+          s = res_dir / "values/strings.xml"
+          if s.exists():
+            st = re.sub(r'(<string\s+name="app_name"[^>]*>)[^<]*(</string>)', r'\1✦·₊ 𝑻𝑹𝑷\2', s.read_text())
+            s.write_text(st)
+          PYEOF
+
+          npx tauri android build --apk --debug --target aarch64 || (sleep 20 && npx tauri android build --apk --debug --target aarch64)
+
+          python3 - << 'PYEOF'
+          import pathlib, zipfile
+          apks = list(pathlib.Path("src-tauri/gen/android/app/build/outputs/apk").rglob("*.apk"))
+          assert apks, "No APK generated!"
+          for apk in apks:
+            with zipfile.ZipFile(apk) as z:
+              names = z.namelist()
+              print("APK:", apk, "entries:", len(names))
+              assert "lib/arm64-v8a/libc++_shared.so" in names, f"Missing libc++_shared.so in {apk}"
+              assert "lib/arm64-v8a/libmcboys_mic_mobile_lib.so" in names, f"Missing native lib in {apk}"
+              assert "assets/worklet/mcboys-worklet.js" in names, f"Missing worklet JS in {apk}"
+              assert "assets/worklet/mcboys_dsp.wasm" in names, f"Missing DSP WASM in {apk}"
+              assert any("ic_launcher" in n for n in names), f"Missing ic_launcher in {apk}"
+          PYEOF
+
+      - name: Optional Signed Release APK (when ANDROID_KEYSTORE_BASE64 secret is set)
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "ANDROID_KEYSTORE_BASE64 secret not set; skipping release signing."
+            exit 0
+          fi
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "$KEYSTORE_B64" | base64 -d > release.keystore
+          npx tauri android build --apk --target aarch64
+          UNSIGNED="$(find src-tauri/gen/android/app/build/outputs/apk/universal/release -name '*.apk' | head -n 1)"
+          if [ -n "$UNSIGNED" ]; then
+            "$SDK_DIR/build-tools/34.0.0/apksigner" sign \
+              --ks release.keystore \
+              --ks-pass "pass:$STORE_PASS" \
+              --ks-key-alias "$KEY_ALIAS" \
+              --key-pass "pass:$KEY_PASS" \
+              --out "${UNSIGNED%.apk}-signed.apk" \
+              "$UNSIGNED"
+          fi
+          rm -f release.keystore
+
+      - name: Upload Android APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: MCBoysMic-Mobile-APK
+          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
