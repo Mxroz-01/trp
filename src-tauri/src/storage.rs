@@ -7,6 +7,18 @@ fn default_true() -> bool {
     true
 }
 
+fn default_mic_engine() -> String {
+    "auto".to_string()
+}
+
+fn default_udp_send_mode() -> String {
+    "raw".to_string()
+}
+
+fn default_discord_aec_mode() -> String {
+    "auto".to_string()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UserProfile {
@@ -49,6 +61,22 @@ pub struct AppSettings {
     pub monitor_enabled: bool,
     #[serde(default = "default_true")]
     pub discord_aec_enabled: bool,
+    #[serde(default = "default_discord_aec_mode")]
+    pub discord_aec_mode: String, // "auto" | "on" | "off"
+    #[serde(default = "default_mic_engine")]
+    pub mic_engine: String, // "auto" | "wasm" | "native_feed"
+    #[serde(default)]
+    pub allow_clean_on_fail: bool,
+    #[serde(default = "default_true")]
+    pub force_phone_mic_with_bt: bool,
+    #[serde(default = "default_true")]
+    pub pip_in_call: bool,
+    #[serde(default)]
+    pub force_wasm_fail_debug: bool,
+    #[serde(default = "default_udp_send_mode")]
+    pub udp_send_mode: String, // "raw" | "processed"
+    #[serde(default)]
+    pub tutorial_seen: bool,
     pub udp_target: String, // e.g. "192.168.1.50:48720"
     pub auto_start: bool,
     pub volume_push_to_destroy: bool,
@@ -65,6 +93,14 @@ impl Default for AppSettings {
             output_mode: "discord".to_string(),
             monitor_enabled: false,
             discord_aec_enabled: true,
+            discord_aec_mode: "auto".to_string(),
+            mic_engine: "auto".to_string(),
+            allow_clean_on_fail: false,
+            force_phone_mic_with_bt: true,
+            pip_in_call: true,
+            force_wasm_fail_debug: false,
+            udp_send_mode: "raw".to_string(),
+            tutorial_seen: false,
             udp_target: "192.168.1.100:48720".to_string(),
             auto_start: false,
             volume_push_to_destroy: false,

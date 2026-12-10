@@ -1,7 +1,7 @@
 mod audio;
 mod storage;
 
-use audio::{MicTestResult, NativeAudioEngine, SharedDspState};
+use audio::{MicTestResult, NativeAudioEngine, SharedDspState, UdpStats};
 use mcboys_dsp::params::{RackParams, PRESET_NAMES};
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -30,6 +30,7 @@ pub struct PermissionStatus {
 pub struct FullStatePayload {
     pub bundle: PersistedBundle,
     pub mics: Vec<String>,
+    pub active_input_route: String,
     pub is_live: bool,
     pub active_path: ActivePath,
     pub preset_names: Vec<String>,
@@ -59,11 +60,28 @@ struct AppContext {
 
 static LIVE_CTX: OnceLock<Arc<AppContext>> = OnceLock::new();
 
+fn compute_effective_aec(mode: &str, has_headset: bool) -> bool {
+    match mode {
+        "on" => true,
+        "off" => false,
+        _ => !has_headset, // auto: OFF with headset (no HW NS/AGC flattening), ON on phone speaker
+    }
+}
+
 fn build_discord_params_payload(rack: &RackParams, settings: &AppSettings) -> String {
+    let has_hs = mcboys_overlay::has_headset_output();
+    let eff_aec = compute_effective_aec(&settings.discord_aec_mode, has_hs);
     serde_json::json!({
         "params_json": serde_json::to_string(rack).unwrap_or_default(),
-        "aec": settings.discord_aec_enabled,
+        "aec": eff_aec,
+        "aec_mode": settings.discord_aec_mode,
+        "has_headset": has_hs,
         "vol_ptd": settings.volume_push_to_destroy,
+        "mic_engine": settings.mic_engine,
+        "allow_clean_on_fail": settings.allow_clean_on_fail,
+        "force_wasm_fail": settings.force_wasm_fail_debug,
+        "force_bt_bypass": settings.force_phone_mic_with_bt,
+        "pip_in_call": settings.pip_in_call,
     })
     .to_string()
 }
@@ -79,7 +97,12 @@ fn build_overlay_state_payload(bundle: &PersistedBundle) -> String {
     .to_string()
 }
 
-fn sync_rack_everywhere(ctx: &AppContext, rack: &RackParams, preset_idx: Option<u32>, emit_to_ui: bool) {
+fn sync_rack_everywhere(
+    ctx: &AppContext,
+    rack: &RackParams,
+    preset_idx: Option<u32>,
+    emit_to_ui: bool,
+) {
     let (ov_payload, dc_payload) = {
         let mut b = ctx.bundle.lock();
         b.rack = rack.clone();
@@ -87,7 +110,10 @@ fn sync_rack_everywhere(ctx: &AppContext, rack: &RackParams, preset_idx: Option<
             b.settings.active_preset_idx = idx;
             let _ = ctx.store.lock().save_settings(&b.settings);
         }
-        (build_overlay_state_payload(&b), build_discord_params_payload(&b.rack, &b.settings))
+        (
+            build_overlay_state_payload(&b),
+            build_discord_params_payload(&b.rack, &b.settings),
+        )
     };
     let _ = ctx.store.lock().save_rack(rack);
     {
@@ -194,12 +220,35 @@ pub extern "C" fn Java_com_mcboys_mic_McBoysBridge_nativeHeadsetDisconnected(
 ) {
     let Some(ctx) = LIVE_CTX.get() else { return };
     ctx.audio.lock().kill_monitor();
-    let updated = {
+    let (updated, dc_payload) = {
         let mut b = ctx.bundle.lock();
         b.settings.monitor_enabled = false;
+        let has_hs = mcboys_overlay::has_headset_output();
+        b.settings.discord_aec_enabled = compute_effective_aec(&b.settings.discord_aec_mode, has_hs);
         let _ = ctx.store.lock().save_settings(&b.settings);
-        b.settings.clone()
+        let dc = build_discord_params_payload(&b.rack, &b.settings);
+        (b.settings.clone(), dc)
     };
+    let _ = mcboys_overlay::push_discord_params(&dc_payload);
+    let _ = ctx.app.emit("route-changed", updated);
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "C" fn Java_com_mcboys_mic_McBoysBridge_nativeAudioRouteChanged(
+    _env: jni::JNIEnv,
+    _cls: jni::objects::JClass,
+) {
+    let Some(ctx) = LIVE_CTX.get() else { return };
+    let (updated, dc_payload) = {
+        let mut b = ctx.bundle.lock();
+        let has_hs = mcboys_overlay::has_headset_output();
+        b.settings.discord_aec_enabled = compute_effective_aec(&b.settings.discord_aec_mode, has_hs);
+        let _ = ctx.store.lock().save_settings(&b.settings);
+        let dc = build_discord_params_payload(&b.rack, &b.settings);
+        (b.settings.clone(), dc)
+    };
+    let _ = mcboys_overlay::push_discord_params(&dc_payload);
     let _ = ctx.app.emit("route-changed", updated);
 }
 
@@ -235,6 +284,8 @@ pub extern "C" fn Java_com_mcboys_mic_McBoysBridge_nativeDiscordClosed(
     _cls: jni::objects::JClass,
 ) {
     let Some(ctx) = LIVE_CTX.get() else { return };
+    ctx.audio.lock().stop();
+    let _ = mcboys_overlay::set_bt_mic_bypass(false);
     let mut path = ctx.active_path.lock();
     if *path == ActivePath::DiscordWebView {
         *path = ActivePath::None;
@@ -268,17 +319,64 @@ pub extern "C" fn Java_com_mcboys_mic_McBoysBridge_nativePushToDestroy(
     sync_rack_everywhere(ctx, &next_rack, None, true);
 }
 
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "C" fn Java_com_mcboys_mic_McBoysBridge_nativeStartFeed(
+    _env: jni::JNIEnv,
+    _cls: jni::objects::JClass,
+) -> jni::sys::jboolean {
+    let Some(ctx) = LIVE_CTX.get() else {
+        return 0;
+    };
+    let mic = ctx.bundle.lock().settings.selected_mic.clone();
+    let mut a = ctx.audio.lock();
+    a.configure_udp(false, "", "raw");
+    let ok = a.start(mic.as_deref(), false, true).is_ok();
+    u8::from(ok)
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "C" fn Java_com_mcboys_mic_McBoysBridge_nativeStopFeed(
+    _env: jni::JNIEnv,
+    _cls: jni::objects::JClass,
+) {
+    let Some(ctx) = LIVE_CTX.get() else { return };
+    ctx.audio.lock().stop();
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "C" fn Java_com_mcboys_mic_McBoysBridge_nativePullPcmB64(
+    env: jni::JNIEnv,
+    _cls: jni::objects::JClass,
+    max_samples: jni::sys::jint,
+) -> jni::sys::jstring {
+    let b64 = if let Some(ctx) = LIVE_CTX.get() {
+        ctx.audio.lock().pull_pcm_b64(max_samples.max(1) as usize)
+    } else {
+        String::new()
+    };
+    env.new_string(b64)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
 #[tauri::command]
 fn get_full_state(ctx: State<Arc<AppContext>>) -> FullStatePayload {
-    let bundle = ctx.bundle.lock().clone();
+    let mut bundle = ctx.bundle.lock().clone();
+    let has_headset = mcboys_overlay::has_headset_output();
+    bundle.settings.discord_aec_enabled =
+        compute_effective_aec(&bundle.settings.discord_aec_mode, has_headset);
     let is_live = ctx.audio.lock().is_live;
     let active_path = *ctx.active_path.lock();
     let mics = NativeAudioEngine::list_inputs();
-    let has_headset = mcboys_overlay::has_headset_output();
+    let active_input_route = mcboys_overlay::get_active_input_route();
     let _ = mcboys_overlay::register_noisy_receiver();
     FullStatePayload {
         bundle,
         mics,
+        active_input_route,
         is_live,
         active_path,
         preset_names: PRESET_NAMES.iter().map(|s| s.to_string()).collect(),
@@ -329,7 +427,10 @@ fn import_rack_json(ctx: State<Arc<AppContext>>, json: String) -> Result<RackPar
 }
 
 #[tauri::command]
-fn save_custom_preset(ctx: State<Arc<AppContext>>, name: String) -> Result<Vec<CustomPreset>, String> {
+fn save_custom_preset(
+    ctx: State<Arc<AppContext>>,
+    name: String,
+) -> Result<Vec<CustomPreset>, String> {
     let mut b = ctx.bundle.lock();
     let rack = b.rack.clone();
     ctx.store.lock().upsert_custom_preset(&name, &rack)?;
@@ -356,10 +457,15 @@ fn save_profile(ctx: State<Arc<AppContext>>, profile: UserProfile) -> Result<(),
 }
 
 #[tauri::command]
-fn save_settings(ctx: State<Arc<AppContext>>, mut settings: AppSettings) -> Result<AppSettings, String> {
-    if settings.monitor_enabled && !mcboys_overlay::has_headset_output() {
+fn save_settings(
+    ctx: State<Arc<AppContext>>,
+    mut settings: AppSettings,
+) -> Result<AppSettings, String> {
+    let has_hs = mcboys_overlay::has_headset_output();
+    if settings.monitor_enabled && !has_hs {
         settings.monitor_enabled = false;
     }
+    settings.discord_aec_enabled = compute_effective_aec(&settings.discord_aec_mode, has_hs);
     let dc_payload = {
         let mut b = ctx.bundle.lock();
         b.settings = settings.clone();
@@ -367,7 +473,11 @@ fn save_settings(ctx: State<Arc<AppContext>>, mut settings: AppSettings) -> Resu
     };
     {
         let mut a = ctx.audio.lock();
-        a.configure_udp(settings.output_mode == "udp", &settings.udp_target);
+        a.configure_udp(
+            settings.output_mode == "udp",
+            &settings.udp_target,
+            &settings.udp_send_mode,
+        );
         if settings.output_mode == "discord" {
             a.stop();
             let mut p = ctx.active_path.lock();
@@ -378,9 +488,42 @@ fn save_settings(ctx: State<Arc<AppContext>>, mut settings: AppSettings) -> Resu
             a.kill_monitor();
         }
     }
+    let _ = mcboys_overlay::set_bt_mic_bypass(settings.force_phone_mic_with_bt);
     ctx.store.lock().save_settings(&settings)?;
     let _ = mcboys_overlay::push_discord_params(&dc_payload);
     Ok(settings)
+}
+
+#[tauri::command]
+fn mark_tutorial_seen(ctx: State<Arc<AppContext>>) -> Result<(), String> {
+    let mut b = ctx.bundle.lock();
+    if !b.settings.tutorial_seen {
+        b.settings.tutorial_seen = true;
+        ctx.store.lock().save_settings(&b.settings)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn reset_tutorial_seen(ctx: State<Arc<AppContext>>) -> Result<AppSettings, String> {
+    let mut b = ctx.bundle.lock();
+    b.settings.tutorial_seen = false;
+    ctx.store.lock().save_settings(&b.settings)?;
+    Ok(b.settings.clone())
+}
+
+#[tauri::command]
+async fn discover_pc_relay() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(audio::discover_pc_relay)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn get_udp_stats(ctx: State<Arc<AppContext>>) -> UdpStats {
+    let live = ctx.audio.lock().is_live;
+    let stats = ctx.dsp.lock().udp_stats(live);
+    stats
 }
 
 #[tauri::command]
@@ -402,16 +545,19 @@ fn import_profile_json(ctx: State<Arc<AppContext>>, json: String) -> Result<User
 fn start_native_audio(ctx: State<Arc<AppContext>>) -> Result<(), String> {
     let active = *ctx.active_path.lock();
     if active == ActivePath::DiscordWebView {
-        return Err("Built-in Discord owns the microphone right now. Close Discord first.".to_string());
+        return Err(
+            "Built-in Discord owns the microphone right now. Close Discord first.".to_string(),
+        );
     }
 
-    let (mic, mode, monitor, target) = {
+    let (mic, mode, monitor, target, send_mode) = {
         let b = ctx.bundle.lock();
         (
             b.settings.selected_mic.clone(),
             b.settings.output_mode.clone(),
             b.settings.monitor_enabled,
             b.settings.udp_target.clone(),
+            b.settings.udp_send_mode.clone(),
         )
     };
 
@@ -425,8 +571,8 @@ fn start_native_audio(ctx: State<Arc<AppContext>>) -> Result<(), String> {
     let use_monitor = mode == "native" && monitor;
     {
         let mut a = ctx.audio.lock();
-        a.configure_udp(mode == "udp", &target);
-        a.start(mic.as_deref(), use_monitor)?;
+        a.configure_udp(mode == "udp", &target, &send_mode);
+        a.start(mic.as_deref(), use_monitor, false)?;
     }
     {
         let mut b = ctx.bundle.lock();
@@ -461,7 +607,10 @@ async fn run_mic_test(ctx: State<'_, Arc<AppContext>>) -> Result<MicTestResult, 
     let shared = Arc::clone(ctx.inner());
     let allow_playback = mcboys_overlay::has_headset_output();
     tauri::async_runtime::spawn_blocking(move || {
-        shared.audio.lock().run_mic_test(mic.as_deref(), rack, allow_playback)
+        shared
+            .audio
+            .lock()
+            .run_mic_test(mic.as_deref(), rack, allow_playback)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -476,12 +625,13 @@ fn toggle_floating_overlay(ctx: State<Arc<AppContext>>, enabled: bool) -> Result
     mcboys_overlay::set_overlay_enabled(enabled, &state_json)
 }
 
-#[tauri::command]
-fn open_discord_webview(
-    ctx: State<Arc<AppContext>>,
+fn prepare_webview_payload(
+    ctx: &AppContext,
     wasm_b64: String,
     worklet_js: String,
-) -> Result<(), String> {
+    pcm_worklet_js: String,
+    mode: &str,
+) -> Result<String, String> {
     if wasm_b64.is_empty() && worklet_js.is_empty() {
         return Err("WASM / worklet missing from bundle".to_string());
     }
@@ -489,20 +639,51 @@ fn open_discord_webview(
     *ctx.active_path.lock() = ActivePath::DiscordWebView;
     let _ = ctx.app.emit("path-changed", ActivePath::DiscordWebView);
 
-    let payload = {
-        let b = ctx.bundle.lock();
-        serde_json::json!({
-            "wasm_b64": wasm_b64,
-            "worklet_js": worklet_js,
-            "params_json": serde_json::to_string(&b.rack).unwrap_or_default(),
-            "aec": b.settings.discord_aec_enabled,
-            "mic": b.settings.selected_mic.clone().unwrap_or_default(),
-            "vol_ptd": b.settings.volume_push_to_destroy,
-            "preset_names": PRESET_NAMES,
-        })
-        .to_string()
-    };
+    let b = ctx.bundle.lock();
+    let _ = mcboys_overlay::set_bt_mic_bypass(b.settings.force_phone_mic_with_bt);
+    let has_hs = mcboys_overlay::has_headset_output();
+    let eff_aec = compute_effective_aec(&b.settings.discord_aec_mode, has_hs);
+    Ok(serde_json::json!({
+        "mode": mode,
+        "wasm_b64": wasm_b64,
+        "worklet_js": worklet_js,
+        "pcm_worklet_js": pcm_worklet_js,
+        "params_json": serde_json::to_string(&b.rack).unwrap_or_default(),
+        "aec": eff_aec,
+        "aec_mode": b.settings.discord_aec_mode,
+        "has_headset": has_hs,
+        "mic": b.settings.selected_mic.clone().unwrap_or_default(),
+        "vol_ptd": b.settings.volume_push_to_destroy,
+        "mic_engine": b.settings.mic_engine,
+        "allow_clean_on_fail": b.settings.allow_clean_on_fail,
+        "force_wasm_fail": b.settings.force_wasm_fail_debug,
+        "force_bt_bypass": b.settings.force_phone_mic_with_bt,
+        "pip_in_call": b.settings.pip_in_call,
+        "preset_names": PRESET_NAMES,
+    })
+    .to_string())
+}
+
+#[tauri::command]
+fn open_discord_webview(
+    ctx: State<Arc<AppContext>>,
+    wasm_b64: String,
+    worklet_js: String,
+    pcm_worklet_js: String,
+) -> Result<(), String> {
+    let payload = prepare_webview_payload(ctx.inner(), wasm_b64, worklet_js, pcm_worklet_js, "discord")?;
     mcboys_overlay::open_discord_webview(&payload)
+}
+
+#[tauri::command]
+fn open_selftest_webview(
+    ctx: State<Arc<AppContext>>,
+    wasm_b64: String,
+    worklet_js: String,
+    pcm_worklet_js: String,
+) -> Result<(), String> {
+    let payload = prepare_webview_payload(ctx.inner(), wasm_b64, worklet_js, pcm_worklet_js, "selftest")?;
+    mcboys_overlay::open_selftest_webview(&payload)
 }
 
 #[tauri::command]
@@ -606,7 +787,6 @@ pub fn run() {
             let store = SqliteStore::open(&data_dir.join("mcboys_mic.db"))
                 .unwrap_or_else(|_| SqliteStore::open_in_memory_fallback());
             let mut bundle = store.load_bundle();
-            // Always start with monitor off and discord safe default unless headphones active
             bundle.settings.monitor_enabled = false;
             bundle.settings.overlay_enabled = false;
             let audio = NativeAudioEngine::new(bundle.rack.clone());
@@ -646,6 +826,11 @@ pub fn run() {
             save_custom_preset,
             save_profile,
             save_settings,
+            mark_tutorial_seen,
+            reset_tutorial_seen,
+            discover_pc_relay,
+            get_udp_stats,
+            open_selftest_webview,
             export_profile_json,
             import_profile_json,
             start_native_audio,

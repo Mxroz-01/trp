@@ -68,6 +68,14 @@ export interface AppSettings {
   output_mode: 'discord' | 'native' | 'udp';
   monitor_enabled: boolean;
   discord_aec_enabled: boolean;
+  discord_aec_mode: 'auto' | 'on' | 'off';
+  mic_engine: 'auto' | 'wasm' | 'native_feed';
+  allow_clean_on_fail: boolean;
+  force_phone_mic_with_bt: boolean;
+  pip_in_call: boolean;
+  force_wasm_fail_debug: boolean;
+  udp_send_mode: 'raw' | 'processed';
+  tutorial_seen: boolean;
   udp_target: string;
   auto_start: boolean;
   volume_push_to_destroy: boolean;
@@ -107,9 +115,19 @@ export interface MicTestResult {
   note: string;
 }
 
+export interface UdpStats {
+  streaming: boolean;
+  target: string;
+  send_mode: string;
+  packets_sent: number;
+  pkt_per_sec: number;
+  last_seq: number;
+}
+
 export interface FullStatePayload {
   bundle: PersistedBundle;
   mics: string[];
+  active_input_route: string;
   is_live: boolean;
   active_path: 'none' | 'native' | 'discord_web_view';
   preset_names: string[];
@@ -126,20 +144,42 @@ export interface TelemetryFrame {
   stage_peaks: number[];
 }
 
+export interface CheckpointItem {
+  id: string;
+  title: string;
+  state: 'IDLE' | 'OK' | 'FAIL';
+  reason: string;
+  ts: string;
+}
+
 export interface DiagnosticsSnapshot {
+  device_model?: string;
+  android_version?: string;
+  webview_package?: string;
+  webview_version?: string;
+  user_agent?: string;
   record_audio_granted?: boolean;
   post_notifications_granted?: boolean;
   overlay_granted?: boolean;
   fgs_running?: boolean;
-  webview_version?: string;
-  user_agent?: string;
   hook_injected?: boolean;
+  active_tier?: string;
+  aec_status?: string;
+  active_input_device?: string;
+  engine_mode?: string;
   gum_count?: number;
   audio_ctx_state?: string;
   wasm_ready?: boolean;
   worklet_ready?: boolean;
   input_rms?: number;
   output_rms?: number;
+  output_peak?: number;
+  native_buf_fill_ms?: number;
+  native_underruns?: number;
+  pipeline_latency_ms?: number;
+  discord_flatten_hint?: boolean;
+  quiet_mic_warn?: boolean;
+  checkpoints?: CheckpointItem[];
   last_error?: string;
   logs?: string[];
 }
@@ -150,6 +190,7 @@ export async function getFullState(): Promise<FullStatePayload> {
   if (!isTauri()) {
     return {
       mics: ['PREVIEW · Built-in Mic', 'PREVIEW · Headset'],
+      active_input_route: 'PREVIEW · Built-in Mic',
       is_live: false,
       active_path: 'none',
       preset_names: ['Loud', 'Destroyed', 'Demon', 'Robot Scream', 'Bass Nuke', 'Total Annihilation'],
@@ -173,6 +214,14 @@ export async function getFullState(): Promise<FullStatePayload> {
           output_mode: 'discord',
           monitor_enabled: false,
           discord_aec_enabled: true,
+          discord_aec_mode: 'auto',
+          mic_engine: 'auto',
+          allow_clean_on_fail: false,
+          force_phone_mic_with_bt: true,
+          pip_in_call: true,
+          force_wasm_fail_debug: false,
+          udp_send_mode: 'raw',
+          tutorial_seen: false,
           udp_target: '192.168.1.100:48720',
           auto_start: false,
           volume_push_to_destroy: false,
@@ -213,6 +262,20 @@ export const saveProfile = (profile: UserProfile) =>
 export const saveSettings = (settings: AppSettings) =>
   isTauri() ? invoke<AppSettings>('save_settings', { settings }) : Promise.resolve(settings);
 
+export const markTutorialSeen = () =>
+  isTauri() ? invoke<void>('mark_tutorial_seen') : Promise.resolve();
+
+export const resetTutorialSeen = () =>
+  isTauri() ? invoke<AppSettings>('reset_tutorial_seen') : Promise.reject('Browser PREVIEW mode');
+
+export const discoverPcRelay = () =>
+  isTauri() ? invoke<string>('discover_pc_relay') : Promise.reject('Discovery requires Android APK');
+
+export const getUdpStats = (): Promise<UdpStats> =>
+  isTauri()
+    ? invoke<UdpStats>('get_udp_stats')
+    : Promise.resolve({ streaming: false, target: '', send_mode: 'raw', packets_sent: 0, pkt_per_sec: 0, last_seq: 0 });
+
 export const exportProfileJson = () =>
   isTauri() ? invoke<string>('export_profile_json') : Promise.resolve('{}');
 
@@ -233,8 +296,11 @@ export const runMicTest = () =>
 export const toggleFloatingOverlay = (enabled: boolean) =>
   isTauri() ? invoke<void>('toggle_floating_overlay', { enabled }) : Promise.resolve();
 
-export const openDiscordWebView = (wasmB64: string, workletJs: string) =>
-  isTauri() ? invoke<void>('open_discord_webview', { wasmB64, workletJs }) : Promise.resolve();
+export const openDiscordWebView = (wasmB64: string, workletJs: string, pcmWorkletJs: string) =>
+  isTauri() ? invoke<void>('open_discord_webview', { wasmB64, workletJs, pcmWorkletJs }) : Promise.resolve();
+
+export const openSelfTestWebView = (wasmB64: string, workletJs: string, pcmWorkletJs: string) =>
+  isTauri() ? invoke<void>('open_selftest_webview', { wasmB64, workletJs, pcmWorkletJs }) : Promise.resolve();
 
 export const requestPermissions = (wantOverlay = false): Promise<PermissionStatus> =>
   isTauri()
@@ -245,7 +311,7 @@ export const openAppSettings = () =>
   isTauri() ? invoke<void>('open_app_settings') : Promise.resolve();
 
 export const getDiagnostics = async (): Promise<DiagnosticsSnapshot> => {
-  if (!isTauri()) return { webview_version: 'PREVIEW', logs: ['Browser preview active'] };
+  if (!isTauri()) return { webview_version: 'PREVIEW', checkpoints: [], logs: ['Browser preview active'] };
   const raw = await invoke<string>('get_diagnostics');
   try { return JSON.parse(raw); } catch { return { last_error: raw }; }
 };
@@ -278,6 +344,16 @@ export async function loadWasmWorkletBase64(): Promise<string> {
 export async function loadWorkletJs(): Promise<string> {
   try {
     const resp = await fetch('/worklet/mcboys-worklet.js');
+    if (!resp.ok) return '';
+    return await resp.text();
+  } catch {
+    return '';
+  }
+}
+
+export async function loadPcmWorkletJs(): Promise<string> {
+  try {
+    const resp = await fetch('/worklet/pcm-player-worklet.js');
     if (!resp.ok) return '';
     return await resp.text();
   } catch {

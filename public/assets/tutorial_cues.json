@@ -1,0 +1,50 @@
+[
+  {
+    "t": 0,
+    "d": 4,
+    "title": "✦·₊ 𝑻𝑹𝑷 · DESTROY YOUR MIC",
+    "text": "TRP — Destroy your mic in Discord"
+  },
+  {
+    "t": 4,
+    "d": 8,
+    "title": "STEP 1 · SAFE OUTPUT ROUTE",
+    "text": "Step 1: Output = Built-in Discord"
+  },
+  {
+    "t": 12,
+    "d": 6,
+    "title": "STEP 2 · GRANT MICROPHONE",
+    "text": "Step 2: Allow the microphone"
+  },
+  {
+    "t": 18,
+    "d": 10,
+    "title": "STEP 3 · SIGN IN TO DISCORD",
+    "text": "Step 3: Log in (QR from another device is easiest)"
+  },
+  {
+    "t": 28,
+    "d": 16,
+    "title": "STEP 4 · DISABLE DISCORD FILTERS",
+    "text": "Step 4: Turn OFF noise suppression, echo cancel, AGC, auto sensitivity"
+  },
+  {
+    "t": 44,
+    "d": 10,
+    "title": "STEP 5 · VERIFY GREEN HUD CHIP",
+    "text": "Step 5: Join a voice channel — chip must be GREEN"
+  },
+  {
+    "t": 54,
+    "d": 10,
+    "title": "STEP 6 · LIVE FLOATING BUBBLE",
+    "text": "Step 6: Control it live with the bubble"
+  },
+  {
+    "t": 64,
+    "d": 8,
+    "title": "HEADPHONES RECOMMENDED",
+    "text": "Use headphones for the full sound. Your mic never plays on your speaker."
+  }
+]

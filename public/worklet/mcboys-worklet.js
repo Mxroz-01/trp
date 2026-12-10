@@ -56,26 +56,25 @@ class McBoysWasmWorklet extends AudioWorkletProcessor {
     this.bufPtr = 0;
     this.memView = null;
     this.pendingParams = null;
-    this.blocks = 0;
     this.inSqAcc = 0;
     this.outSqAcc = 0;
     this.sampAcc = 0;
+    this.maxPeak = 0;
+    this.clipCount = 0;
+    this.lastTelemetryTime = 0;
+    this.lastErrTime = -10;
 
     this.port.onmessage = (e) => {
       const msg = e.data || {};
       if (msg.type === 'init' && msg.wasmBytes) {
         WebAssembly.instantiate(msg.wasmBytes)
-          .then((res) => {
-            this.exports = res.instance.exports;
-            this.ptr = this.exports.dsp_new(sampleRate);
-            this.bufPtr = this.exports.dsp_alloc(128);
-            if (!this.ptr || !this.bufPtr) {
-              throw new Error('WASM allocator returned null pointer');
-            }
-            this.refreshView();
-            if (this.pendingParams) this.applyParams(this.pendingParams);
-            this.port.postMessage({ type: 'ready' });
-          })
+          .then((res) => this.bootExports(res.instance.exports))
+          .catch((err) => {
+            this.port.postMessage({ type: 'error', reason: String(err && err.message ? err.message : err) });
+          });
+      } else if (msg.type === 'module' && msg.wasmModule) {
+        WebAssembly.instantiate(msg.wasmModule)
+          .then((inst) => this.bootExports((inst.exports ? inst : inst.instance).exports))
           .catch((err) => {
             this.port.postMessage({ type: 'error', reason: String(err && err.message ? err.message : err) });
           });
@@ -86,6 +85,30 @@ class McBoysWasmWorklet extends AudioWorkletProcessor {
     };
   }
 
+  bootExports(exp) {
+    this.exports = exp;
+    this.ptr = exp.dsp_new(sampleRate);
+    this.bufPtr = exp.dsp_alloc(128);
+    if (!this.ptr || !this.bufPtr) {
+      throw new Error('WASM allocator returned null pointer');
+    }
+    this.refreshView();
+    // 128-zero self-test before claiming ready
+    this.memView.fill(0);
+    exp.dsp_process(this.ptr, this.bufPtr, 128);
+    for (let i = 0; i < 128; i++) {
+      if (!Number.isFinite(this.memView[i])) {
+        throw new Error('WASM self-check produced non-finite output');
+      }
+    }
+    if (exp.dsp_reset) exp.dsp_reset(this.ptr);
+    if (this.pendingParams) {
+      this.applyParams(this.pendingParams);
+      this.pendingParams = null;
+    }
+    this.port.postMessage({ type: 'ready' });
+  }
+
   refreshView() {
     if (!this.exports || !this.bufPtr) return;
     if (!this.memView || this.memView.buffer !== this.exports.memory.buffer) {
@@ -93,7 +116,8 @@ class McBoysWasmWorklet extends AudioWorkletProcessor {
     }
   }
 
-  applyParams(p) {
+  applyParams(raw) {
+    const p = raw && raw.rack ? raw.rack : raw;
     const w = this.exports;
     const r = this.ptr;
     if (!w || !r || !p) return;
@@ -106,43 +130,99 @@ class McBoysWasmWorklet extends AudioWorkletProcessor {
   }
 
   process(inputs, outputs) {
-    const inp = inputs[0] && inputs[0][0];
+    const chList = inputs[0];
     const out = outputs[0] && outputs[0][0];
-    if (!inp || !out) return true;
+    if (!out) return true;
+    let firstCh = null;
+    if (chList) {
+      for (let k = 0; k < chList.length; k++) {
+        if (chList[k] && chList[k].length > 0) {
+          firstCh = chList[k];
+          break;
+        }
+      }
+    }
+    if (!firstCh) {
+      out.fill(0);
+      return true;
+    }
+
+    const len = firstCh.length;
+    let inp = firstCh;
+    if (chList.length > 1) {
+      if (!this.mixBuf || this.mixBuf.length < len) {
+        this.mixBuf = new Float32Array(len);
+      }
+      const mix = this.mixBuf;
+      mix.fill(0, 0, len);
+      for (let k = 0; k < chList.length; k++) {
+        const c = chList[k];
+        if (!c) continue;
+        const m = len < c.length ? len : c.length;
+        for (let i = 0; i < m; i++) mix[i] += c[i];
+      }
+      inp = mix.length === len ? mix : mix.subarray(0, len);
+    }
 
     let inSq = 0;
-    for (let i = 0; i < inp.length; i++) inSq += inp[i] * inp[i];
+    for (let i = 0; i < len; i++) inSq += inp[i] * inp[i];
 
+    let nonFinite = false;
+    let outSq = 0;
     if (this.exports && this.ptr && this.bufPtr) {
       try {
         this.refreshView();
         this.memView.set(inp);
         this.exports.dsp_process(this.ptr, this.bufPtr, inp.length);
-        out.set(this.memView);
+        for (let i = 0; i < inp.length; i++) {
+          const v = this.memView[i];
+          if (!Number.isFinite(v)) {
+            nonFinite = true;
+            break;
+          }
+          const a = Math.abs(v);
+          outSq += v * v;
+          if (a > this.maxPeak) this.maxPeak = a;
+          if (a >= 0.985) this.clipCount += 1;
+          // Hard-clip strictly to [-1, 1] at WebRTC PCM boundary so post-gain > 1.0 never wraps libwebrtc i16
+          out[i] = v > 1.0 ? 1.0 : (v < -1.0 ? -1.0 : v);
+        }
+        if (nonFinite) {
+          out.fill(0);
+          outSq = 0;
+          if (this.exports.dsp_reset) this.exports.dsp_reset(this.ptr);
+          if (currentTime - this.lastErrTime >= 2.0) {
+            this.lastErrTime = currentTime;
+            this.port.postMessage({ type: 'error', reason: 'non-finite output (reset DSP)' });
+          }
+        }
       } catch (err) {
-        out.set(inp);
+        out.fill(0);
         this.port.postMessage({ type: 'error', reason: String(err && err.message ? err.message : err) });
         return false;
       }
     } else {
-      out.set(inp);
+      out.fill(0);
     }
-
-    let outSq = 0;
-    for (let i = 0; i < out.length; i++) outSq += out[i] * out[i];
 
     this.inSqAcc += inSq;
     this.outSqAcc += outSq;
     this.sampAcc += inp.length;
-    this.blocks += 1;
-    if (this.blocks >= 8 && this.sampAcc > 0) {
+    if (currentTime - this.lastTelemetryTime >= 0.20 && this.sampAcc > 0) {
       const inRms = Math.sqrt(this.inSqAcc / this.sampAcc);
       const outRms = Math.sqrt(this.outSqAcc / this.sampAcc);
-      this.port.postMessage({ type: 'telemetry', inRms, outRms });
-      this.blocks = 0;
+      this.port.postMessage({
+        type: 'telemetry',
+        inRms,
+        outRms,
+        peak: this.maxPeak,
+        clips: this.clipCount,
+      });
+      this.lastTelemetryTime = currentTime;
       this.inSqAcc = 0;
       this.outSqAcc = 0;
       this.sampAcc = 0;
+      this.maxPeak = 0;
     }
     return true;
   }

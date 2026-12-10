@@ -102,6 +102,8 @@ class McBoysOverlayService : Service() {
                 callFgsActive = false
                 if (!bubbleOverlayActive) {
                     stopAllAndFinish()
+                } else {
+                    ensureForeground()
                 }
                 return START_NOT_STICKY
             }
@@ -147,6 +149,14 @@ class McBoysOverlayService : Service() {
         val openIntent = packageManager.getLaunchIntentForPackage(packageName)?.let {
             PendingIntent.getActivity(this, 10, it, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         }
+        val returnCallIntent = PendingIntent.getActivity(
+            this,
+            12,
+            Intent(this, DiscordWebViewActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NEW_TASK)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
         val stopIntent = PendingIntent.getService(
             this,
             11,
@@ -160,11 +170,26 @@ class McBoysOverlayService : Service() {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
         }
+        val stopAction = Notification.Action.Builder(
+            android.graphics.drawable.Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
+            "Stop",
+            stopIntent
+        ).build()
         nBuilder.setContentTitle("✦·₊ 𝑻𝑹𝑷")
-            .setContentText(if (bubbleOverlayActive) "Floating controller active" else "Discord call mic service active")
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .addAction(Notification.Action.Builder(null, "Stop overlay", stopIntent).build())
-        openIntent?.let { nBuilder.setContentIntent(it) }
+            .setContentText(if (callFgsActive) "Mic live — tap Return to call" else "Floating controller active")
+            .setSmallIcon(android.graphics.drawable.Icon.createWithResource(this, android.R.drawable.ic_btn_speak_now))
+            .addAction(stopAction)
+        if (callFgsActive) {
+            val returnAction = Notification.Action.Builder(
+                android.graphics.drawable.Icon.createWithResource(this, android.R.drawable.ic_menu_call),
+                "Return to call",
+                returnCallIntent
+            ).build()
+            nBuilder.addAction(returnAction)
+            nBuilder.setContentIntent(returnCallIntent)
+        } else {
+            openIntent?.let { nBuilder.setContentIntent(it) }
+        }
 
         val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         if (callFgsActive && !hasMic) {
@@ -195,7 +220,7 @@ class McBoysOverlayService : Service() {
     }
 
     private fun parseStateJson(raw: String?) {
-        val src = raw ?: McBoysBridge.cachedParamsJson
+        val src = raw ?: McBoysBridge.cachedOverlayStateJson
         if (src.isBlank()) return
         try {
             val o = JSONObject(src)
@@ -579,7 +604,7 @@ class McBoysTileService : TileService() {
     override fun onClick() {
         val next = !McBoysOverlayService.isBubbleVisible
         if (next) {
-            McBoysBridge.startOverlay(this, McBoysBridge.cachedParamsJson)
+            McBoysBridge.startOverlay(this, McBoysBridge.cachedOverlayStateJson)
         } else {
             McBoysBridge.stopOverlay(this)
         }

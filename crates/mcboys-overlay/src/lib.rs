@@ -278,8 +278,67 @@ pub fn get_diagnostics_json() -> String {
             "input_rms": 0.0,
             "output_rms": 0.0,
             "last_error": "",
+            "checkpoints": {},
             "logs": ["Running on desktop target"]
         })
         .to_string()
+    }
+}
+
+pub fn open_selftest_webview(payload_json: &str) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        android_jni::call_void_str("openSelfTestWebView", Some(payload_json))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = payload_json;
+        Ok(())
+    }
+}
+
+pub fn set_wifi_lock(enable: bool) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        android_jni::call_void_bool("setWifiLock", enable)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = enable;
+        Ok(())
+    }
+}
+
+pub fn set_bt_mic_bypass(enable: bool) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        android_jni::call_void_bool("setCommunicationBluetoothBypass", enable)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = enable;
+        Ok(())
+    }
+}
+
+pub fn get_active_input_route() -> String {
+    #[cfg(target_os = "android")]
+    {
+        android_jni::call_str("getActiveInputDeviceName").unwrap_or_else(|_| "Unknown".to_string())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        "Desktop Soundcard".to_string()
+    }
+}
+
+pub fn log_native_line(msg: &str) {
+    #[cfg(target_os = "android")]
+    {
+        let _ = android_jni::call_void_str("logNativeLine", Some(msg));
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = msg;
     }
 }

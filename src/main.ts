@@ -3,23 +3,29 @@ import {
   AppSettings,
   CustomPreset,
   DiagnosticsSnapshot,
+  discoverPcRelay,
   exportProfileJson,
   exportRackJson,
   getDiagnostics,
   getFullState,
+  getUdpStats,
   importProfileJson,
   importRackJson,
   isTauri,
+  loadPcmWorkletJs,
   loadWasmWorkletBase64,
   loadWorkletJs,
+  markTutorialSeen,
   MicTestResult,
   onEvent,
   onTelemetry,
   openAppSettings,
   openDiscordWebView,
+  openSelfTestWebView,
   PermissionStatus,
   RackParams,
   requestPermissions,
+  resetTutorialSeen,
   runMicTest,
   saveCustomPreset,
   saveProfile,
@@ -30,6 +36,7 @@ import {
   stopNativeAudio,
   TelemetryFrame,
   toggleFloatingOverlay,
+  UdpStats,
   updateRackParams,
   UserProfile,
 } from './bridge';
@@ -37,11 +44,29 @@ import { CanvasVisualizer } from './visualizer';
 
 type TabId = 'home' | 'rack' | 'vis' | 'presets' | 'discord' | 'profile';
 
+interface TutorialCue {
+  t: number;
+  d: number;
+  title?: string;
+  text: string;
+}
+
+const DEFAULT_CUES: TutorialCue[] = [
+  { t: 0, d: 4, title: '✦·₊ 𝑻𝑹𝑷 · DESTROY YOUR MIC', text: 'TRP — Destroy your mic in Discord' },
+  { t: 4, d: 8, title: 'STEP 1 · SAFE OUTPUT ROUTE', text: 'Step 1: Output = Built-in Discord' },
+  { t: 12, d: 6, title: 'STEP 2 · GRANT MICROPHONE', text: 'Step 2: Allow the microphone' },
+  { t: 18, d: 10, title: 'STEP 3 · SIGN IN TO DISCORD', text: 'Step 3: Log in (QR from another device is easiest)' },
+  { t: 28, d: 16, title: 'STEP 4 · DISABLE DISCORD FILTERS', text: 'Step 4: Turn OFF noise suppression, echo cancel, AGC, auto sensitivity' },
+  { t: 44, d: 10, title: 'STEP 5 · VERIFY GREEN HUD CHIP', text: 'Step 5: Join a voice channel — chip must be GREEN' },
+  { t: 54, d: 10, title: 'STEP 6 · LIVE FLOATING BUBBLE', text: 'Step 6: Control it live with the bubble' },
+  { t: 64, d: 8, title: 'HEADPHONES RECOMMENDED', text: 'Use headphones for the full sound. Your mic never plays on your speaker.' },
+];
+
 const BOOT_TIPS = [
   'Voice effects run inside Built-in Discord WebView with zero phone-speaker playback.',
   'Slide BADNESS past 85% to unlock ring-mod scream & sub detonation.',
   'No limiter. No safety ceiling. Plug in headphones before enabling monitor.',
-  'Drag the floating bubble to the bottom ✕ anytime to dismiss.',
+  'Use Path C (PC UDP Relay) to stream directly into PC MCBoysMic -> VB-Cable.',
 ];
 
 class McBoysApp {
@@ -53,17 +78,21 @@ class McBoysApp {
   private customPresets: CustomPreset[] = [];
   private presetNames: string[] = ['Loud', 'Destroyed', 'Demon', 'Robot Scream', 'Bass Nuke', 'Total Annihilation'];
   private mics: string[] = [];
+  private activeInputRoute = 'Default';
   private isLive = false;
   private activePath: 'none' | 'native' | 'discord_web_view' = 'none';
   private hasHeadset = false;
   private wasmB64 = '';
   private workletJs = '';
+  private pcmWorkletJs = '';
   private activePreset = 'Destroyed';
   private showSettingsSheet = false;
   private statusBanner = '';
   private diag: DiagnosticsSnapshot = {};
+  private udpStats: UdpStats = { streaming: false, target: '', send_mode: 'raw', packets_sent: 0, pkt_per_sec: 0, last_seq: 0 };
   private micTestResult: MicTestResult | null = null;
   private testingMic = false;
+  private tutorialCleanup: (() => void) | null = null;
   private visualizer = new CanvasVisualizer();
 
   async init() {
@@ -72,7 +101,7 @@ class McBoysApp {
       bgVid?.pause();
 
       this.renderSplash();
-      const minWait = new Promise((r) => setTimeout(r, 2200));
+      const minWait = new Promise((r) => setTimeout(r, 2000));
 
       this.setSplashStage(25, 'Booting DSP...');
       const state = await getFullState();
@@ -83,16 +112,22 @@ class McBoysApp {
       this.presetNames = state.preset_names;
       this.activePreset = this.presetNames[this.settings.active_preset_idx] ?? 'Destroyed';
       this.mics = state.mics;
+      this.activeInputRoute = state.active_input_route || 'Default';
       this.isLive = state.is_live;
       this.activePath = state.active_path;
       this.hasHeadset = state.has_headset;
       document.documentElement.style.setProperty('--accent', this.profile.accent_color || '#4DB8FF');
       this.visualizer.setAccent(this.profile.accent_color || '#4DB8FF');
 
-      this.setSplashStage(58, 'Loading WASM worklet...');
-      const [wB64, wJs] = await Promise.all([loadWasmWorkletBase64(), loadWorkletJs()]);
+      this.setSplashStage(58, 'Loading WASM & PCM worklets...');
+      const [wB64, wJs, pJs] = await Promise.all([
+        loadWasmWorkletBase64(),
+        loadWorkletJs(),
+        loadPcmWorkletJs(),
+      ]);
       this.wasmB64 = wB64;
       this.workletJs = wJs;
+      this.pcmWorkletJs = pJs;
 
       this.setSplashStage(82, 'Warming Discord bridge...');
       this.setupGyroParallax();
@@ -156,9 +191,16 @@ class McBoysApp {
       if (btn) btn.textContent = ev.running ? '✕ HIDE BUBBLE' : '🫧 FLOATING BUBBLE';
     });
 
-    onEvent<AppSettings>('route-changed', (next) => {
+    onEvent<AppSettings>('route-changed', async (next) => {
       this.settings = next;
-      this.statusBanner = 'Headset unplugged — local headphone monitoring turned off to prevent feedback.';
+      const fresh = await getFullState().catch(() => null);
+      if (fresh) {
+        this.hasHeadset = fresh.has_headset;
+        this.activeInputRoute = fresh.active_input_route;
+      }
+      this.statusBanner = next.monitor_enabled
+        ? 'Audio route updated.'
+        : 'Audio route changed — local speaker monitoring stays blocked.';
       this.renderTab();
     });
 
@@ -167,6 +209,16 @@ class McBoysApp {
       this.isLive = p === 'native';
       this.renderMain();
     });
+
+    setInterval(async () => {
+      if (this.settings && this.settings.output_mode === 'udp' && this.isLive) {
+        this.udpStats = await getUdpStats().catch(() => this.udpStats);
+        const stEl = document.getElementById('udpStatusLine');
+        if (stEl) {
+          stEl.textContent = `Streaming -> ${this.udpStats.target} · ${this.udpStats.pkt_per_sec} pkt/s · Mode: ${this.udpStats.send_mode.toUpperCase()} · RTT n/a`;
+        }
+      }
+    }, 1000);
   }
 
   private renderSplash() {
@@ -217,6 +269,201 @@ class McBoysApp {
       this.renderMain();
     }
     return p;
+  }
+
+  private async launchDiscord() {
+    try {
+      await openDiscordWebView(this.wasmB64, this.workletJs, this.pcmWorkletJs);
+    } catch (e) {
+      this.statusBanner = String(e);
+      this.renderMain();
+    }
+  }
+
+  private async renderTutorial(manual: boolean, launchAfter: boolean) {
+    this.tutorialCleanup?.();
+    let cues: TutorialCue[] = DEFAULT_CUES;
+    try {
+      const r = await fetch('/assets/tutorial_cues.json');
+      if (r.ok) cues = await r.json();
+    } catch {}
+
+    const overlay = document.createElement('div');
+    overlay.id = 'tutorialOverlay';
+    overlay.className = 'tutorial-overlay';
+    overlay.innerHTML = `
+      <div class="tutorial-frame">
+        <video id="tutVideo" class="tutorial-video" playsinline preload="auto" src="/assets/tutorial.mp4"></video>
+        <div id="tutSlides" class="tutorial-slide-deck" style="display:none"></div>
+        <div style="position:relative;z-index:2;display:flex;justify-content:space-between;align-items:center;padding:12px">
+          <div style="display:flex;align-items:center;gap:8px;background:rgba(6,9,16,0.75);padding:5px 10px;border-radius:999px;border:1px solid rgba(77,184,255,0.4)">
+            <img src="/assets/app_icon.png" style="width:20px;height:20px;border-radius:50%" />
+            <span style="font-size:10px;font-weight:900;color:#4DB8FF">HOW TO USE MIC</span>
+          </div>
+          <div style="display:flex;gap:6px">
+            <button id="tutMuteBtn" class="btn" style="padding:6px 10px;font-size:11px">🔊</button>
+            <button id="tutSkipBtn" class="btn primary" style="padding:6px 12px;font-size:11px;visibility:hidden">SKIP ▶</button>
+          </div>
+        </div>
+        <div style="position:relative;z-index:2;padding:12px">
+          <div id="tutCaption" class="tutorial-caption">${cues[0]?.text || ''}</div>
+          <div style="height:4px;background:rgba(255,255,255,0.18);border-radius:4px;margin-top:8px;overflow:hidden">
+            <div id="tutBar" style="height:100%;width:0%;background:#4DB8FF;transition:width 0.2s linear"></div>
+          </div>
+          <div id="tutDots" style="display:flex;justify-content:center;gap:6px;margin-top:8px">
+            ${cues.map((_, i) => `<span class="tut-dot" data-i="${i}" style="width:7px;height:7px;border-radius:50%;background:rgba(255,255,255,0.28)"></span>`).join('')}
+          </div>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(overlay);
+
+    const vid = document.getElementById('tutVideo') as HTMLVideoElement;
+    const slidesEl = document.getElementById('tutSlides')!;
+    const capEl = document.getElementById('tutCaption')!;
+    const barEl = document.getElementById('tutBar')!;
+    const skipBtn = document.getElementById('tutSkipBtn')!;
+    const muteBtn = document.getElementById('tutMuteBtn')!;
+    const dots = Array.from(overlay.querySelectorAll<HTMLElement>('.tut-dot'));
+
+    let finished = false;
+    let markedSeen = false;
+    let slideTimer: number | null = null;
+    const markOnce = () => {
+      if (!manual && !markedSeen) {
+        markedSeen = true;
+        this.settings.tutorial_seen = true;
+        markTutorialSeen().catch(() => {});
+      }
+    };
+
+    const finishTutorial = async (shouldLaunch: boolean) => {
+      if (finished) return;
+      finished = true;
+      this.tutorialCleanup?.();
+      this.tutorialCleanup = null;
+      overlay.style.opacity = '0';
+      overlay.style.transform = 'scale(1.06)';
+      overlay.style.transition = 'opacity 0.22s ease, transform 0.22s ease';
+      setTimeout(() => overlay.remove(), 230);
+      if (shouldLaunch) {
+        await this.launchDiscord();
+      }
+    };
+
+    const showSkipTimer = window.setTimeout(() => {
+      skipBtn.style.visibility = 'visible';
+    }, 2000);
+
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape' || ev.key === 'BrowserBack') {
+        ev.preventDefault();
+        finishTutorial(launchAfter);
+      }
+    };
+    const onPop = () => finishTutorial(launchAfter);
+    const onVis = () => {
+      if (!vid || slidesEl.style.display !== 'none') return;
+      if (document.hidden) vid.pause();
+      else vid.play().catch(() => {});
+    };
+
+    window.history.pushState({ trpTutorial: true }, '');
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('popstate', onPop);
+    document.addEventListener('visibilitychange', onVis);
+
+    this.tutorialCleanup = () => {
+      clearTimeout(showSkipTimer);
+      if (slideTimer) clearInterval(slideTimer);
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('popstate', onPop);
+      document.removeEventListener('visibilitychange', onVis);
+      vid.pause();
+    };
+
+    skipBtn.onclick = () => {
+      this.haptic();
+      markOnce();
+      finishTutorial(launchAfter);
+    };
+
+    muteBtn.onclick = () => {
+      vid.muted = !vid.muted;
+      muteBtn.textContent = vid.muted ? '🔇 UNMUTE' : '🔊';
+    };
+
+    const setDot = (idx: number) => {
+      dots.forEach((d, i) => {
+        d.style.background = i === idx ? '#4DB8FF' : 'rgba(255,255,255,0.28)';
+      });
+    };
+
+    const startSlideFallback = () => {
+      vid.style.display = 'none';
+      slidesEl.style.display = 'flex';
+      muteBtn.style.display = 'none';
+      markOnce();
+      let idx = 0;
+      const icons = ['💥', '📱', '🎙️', '📷', '🎚️', '🟢', '🫧', '🎧'];
+      const drawSlide = () => {
+        const c = cues[idx];
+        slidesEl.innerHTML = `
+          <div style="font-size:48px;margin-bottom:12px">${icons[idx % icons.length]}</div>
+          <div style="font-size:12px;font-weight:900;color:#4DB8FF;letter-spacing:0.1em;margin-bottom:8px">${c.title || ''}</div>
+          <div class="glass-card" style="padding:16px;font-size:15px;font-weight:800;line-height:1.45">${c.text}</div>
+        `;
+        capEl.textContent = `Slide ${idx + 1} / ${cues.length}`;
+        barEl.style.width = `${Math.round(((idx + 1) / cues.length) * 100)}%`;
+        setDot(idx);
+      };
+      drawSlide();
+      slideTimer = window.setInterval(() => {
+        idx += 1;
+        if (idx >= cues.length) {
+          finishTutorial(launchAfter);
+        } else {
+          drawSlide();
+        }
+      }, 4000);
+    };
+
+    vid.onclick = () => {
+      if (vid.paused) vid.play().catch(() => {});
+      else vid.pause();
+    };
+    vid.onplaying = () => markOnce();
+    vid.ontimeupdate = () => {
+      const t = vid.currentTime || 0;
+      const dur = vid.duration && Number.isFinite(vid.duration) ? vid.duration : 72;
+      barEl.style.width = `${Math.min(100, (t / dur) * 100)}%`;
+      const idx = cues.findIndex((c) => t >= c.t && t < c.t + c.d);
+      if (idx >= 0) {
+        capEl.textContent = cues[idx].text;
+        setDot(idx);
+      }
+    };
+    vid.onended = () => finishTutorial(launchAfter);
+    vid.onerror = () => startSlideFallback();
+
+    try {
+      vid.muted = false;
+      await vid.play();
+      markOnce();
+    } catch {
+      try {
+        vid.muted = true;
+        muteBtn.textContent = '🔇 UNMUTE';
+        await vid.play();
+        markOnce();
+      } catch {
+        startSlideFallback();
+      }
+    }
+  }
+
+  private async startTutorial(manual: boolean) {
+    await this.renderTutorial(manual, !manual);
   }
 
   private renderOnboarding() {
@@ -316,7 +563,10 @@ class McBoysApp {
     document.getElementById('hdrProfile')!.onclick = () => { this.tab = 'profile'; this.renderMain(); };
     document.getElementById('gearBtn')!.onclick = async () => {
       this.showSettingsSheet = !this.showSettingsSheet;
-      if (this.showSettingsSheet) this.diag = await getDiagnostics();
+      if (this.showSettingsSheet) {
+        this.diag = await getDiagnostics();
+        this.udpStats = await getUdpStats().catch(() => this.udpStats);
+      }
       this.renderTab();
     };
     document.querySelectorAll<HTMLButtonElement>('.nav-btn').forEach((b) => {
@@ -349,12 +599,12 @@ class McBoysApp {
 
   private renderHome(el: HTMLElement) {
     const monitorNote = this.settings.output_mode === 'discord'
-      ? 'Route: Built-in Discord WebView (use DISCORD tab below; speaker never plays your mic).'
+      ? 'Route: Built-in Discord WebView only (official Discord Android app cannot be hooked without root).'
       : this.settings.output_mode === 'udp'
-      ? `Route: UDP to PC (${this.settings.udp_target}) — phone speaker muted.`
+      ? `Route: PC UDP v2 Relay (${this.settings.udp_target}) -> PC VB-Cable -> Real PC Discord/Games.`
       : this.settings.monitor_enabled
-      ? 'Route: Native + Headphones Monitor ONLY.'
-      : 'Route: Native Meters Only (Speaker monitor OFF).';
+      ? 'Route: Native Oboe + Headphones Monitor ONLY.'
+      : 'Route: Native Oboe Meters Only (Speaker monitor blocked).';
 
     el.innerHTML = `
       <div id="heroLogo" style="text-align:center;padding:6px 0;animation:logoFloat 3.4s ease-in-out infinite">
@@ -381,8 +631,9 @@ class McBoysApp {
       </div>
 
       <div class="glass-card" style="padding:14px">
-        <div style="font-size:11px;color:#9fb2c8;margin-bottom:8px">${monitorNote}</div>
-        <label style="font-size:10px;color:#aaa;font-weight:800">MICROPHONE SOURCE</label>
+        <div style="font-size:11px;color:#9fb2c8;margin-bottom:6px">${monitorNote}</div>
+        ${this.settings.output_mode === 'udp' ? `<div id="udpStatusLine" style="font-size:10.5px;color:#4DB8FF;margin-bottom:8px;font-weight:700">${this.isLive ? `Streaming -> ${this.settings.udp_target} · ${this.udpStats.pkt_per_sec} pkt/s` : `UDP Ready -> ${this.settings.udp_target}`}</div>` : ''}
+        <label style="font-size:10px;color:#aaa;font-weight:800">MICROPHONE SOURCE (ACTIVE: ${this.activeInputRoute})</label>
         <select id="micSelect" style="width:100%;padding:9px;margin:6px 0 10px;border-radius:10px;background:#0d131f;border:1px solid #33ffffff;color:#fff">
           ${this.mics.map((m) => `<option ${this.settings.selected_mic === m ? 'selected' : ''} value="${m}">${m}</option>`).join('')}
         </select>
@@ -605,43 +856,99 @@ class McBoysApp {
   private renderDiscord(el: HTMLElement) {
     const wasmOk = Boolean(this.wasmB64 && this.workletJs);
     el.innerHTML = `
-      <div class="glass-card active-fx" style="padding:18px">
+      <div class="glass-card active-fx" style="padding:16px">
         <div style="font-size:11px;color:var(--accent);font-weight:800;margin-bottom:4px">NO-ROOT BUILT-IN DISCORD BRIDGE</div>
-        <h3 style="margin:0 0 8px">WASM AudioWorklet Mic Hook</h3>
-        <p style="font-size:12px;color:#cbd5e1;line-height:1.45;margin:0 0 10px">
-          On an unrooted phone, effects apply <strong>only inside Built-in Discord WebView</strong> (never inside the official Discord app). Your processed mic feeds only Discord voice chat and is never played on your phone speaker.
+        <h3 style="margin:0 0 6px">16-Checkpoint Mic Hook + Path B Fallback</h3>
+        <p style="font-size:11.5px;color:#cbd5e1;line-height:1.45;margin:0 0 8px">
+          Effects apply <strong>only inside Built-in Discord WebView</strong> or <strong>Path C (PC UDP Relay)</strong>. The standalone Discord Android app cannot be hooked without root.
         </p>
-        <p style="font-size:11.5px;color:#9fb2c8;margin:0 0 12px">
-          💡 Use wired/Bluetooth headphones for cleanest audio. Tip: Log in with <strong>QR scan</strong> from another device if captcha slows down.
-        </p>
-        <div style="margin-bottom:12px" class="badge" style="border-color:${wasmOk ? '#22c55e' : '#ff453a'}">
-          ${wasmOk ? '✓ WASM + SINGLE WORKLET READY' : '✕ WASM / WORKLET MISSING FROM BUNDLE — REBUILD REQUIRED'}
+        <div style="margin-bottom:10px;border-color:${wasmOk ? '#22c55e' : '#ff453a'}" class="badge">
+          ${wasmOk ? '✓ WASM + PCM WORKLET READY' : '✕ WASM / WORKLET MISSING FROM BUNDLE'}
         </div>
-        <label style="display:flex;gap:8px;align-items:center;margin:8px 0 12px;font-size:12px">
-          <input id="dcAec" type="checkbox" ${this.settings.discord_aec_enabled ? 'checked' : ''} />
-          Echo Cancel (recommended if talking on phone speaker)
-        </label>
-        <button id="launchDc" class="btn primary" style="width:100%" ${wasmOk ? '' : 'disabled'}>
-          ${wasmOk ? 'OPEN BUILT-IN DISCORD ▶' : 'CANNOT LAUNCH WITHOUT WASM WORKLET'}
+
+        <label style="display:block;font-size:10px;color:#aaa;font-weight:800;margin-top:4px">MIC ENGINE</label>
+        <select id="dcEngine" style="width:100%;padding:8px;margin:4px 0 8px;border-radius:10px;background:#0d131f;border:1px solid #33ffffff;color:#fff">
+          <option value="auto" ${this.settings.mic_engine === 'auto' ? 'selected' : ''}>Auto (Tiers 1-4 WASM -> Path B Native Feed fallback)</option>
+          <option value="wasm" ${this.settings.mic_engine === 'wasm' ? 'selected' : ''}>WASM in page only</option>
+          <option value="native_feed" ${this.settings.mic_engine === 'native_feed' ? 'selected' : ''}>Path B: Native Rust Oboe DSP -> PCM feed</option>
+        </select>
+
+        <label style="display:block;font-size:10px;color:#aaa;font-weight:800">ECHO CANCEL (AEC)</label>
+        <select id="dcAecMode" style="width:100%;padding:8px;margin:4px 0 8px;border-radius:10px;background:#0d131f;border:1px solid #33ffffff;color:#fff">
+          <option value="auto" ${this.settings.discord_aec_mode === 'auto' ? 'selected' : ''}>Auto (OFF on headphones for loudest FX, ON on speaker)</option>
+          <option value="on" ${this.settings.discord_aec_mode === 'on' ? 'selected' : ''}>Always ON</option>
+          <option value="off" ${this.settings.discord_aec_mode === 'off' ? 'selected' : ''}>Always OFF (Maximum aggression)</option>
+        </select>
+
+        <label style="display:flex;gap:8px;align-items:center;margin:6px 0;font-size:11.5px"><input id="dcBtMic" type="checkbox" ${this.settings.force_phone_mic_with_bt ? 'checked' : ''} /> Keep phone mic even with Bluetooth</label>
+        <label style="display:flex;gap:8px;align-items:center;margin:6px 0;font-size:11.5px"><input id="dcPip" type="checkbox" ${this.settings.pip_in_call ? 'checked' : ''} /> Picture-in-Picture while in call</label>
+        <label style="display:flex;gap:8px;align-items:center;margin:6px 0;font-size:11.5px"><input id="dcAllowClean" type="checkbox" ${this.settings.allow_clean_on_fail ? 'checked' : ''} /> Allow clean mic if FX fails (OFF = mute on failure)</label>
+        <label style="display:flex;gap:8px;align-items:center;margin:6px 0 10px;font-size:11.5px;color:#ff9f0a"><input id="dcForceWasmFail" type="checkbox" ${this.settings.force_wasm_fail_debug ? 'checked' : ''} /> Force WASM fail (debug Path B fallback)</label>
+
+        <button id="launchDc" class="btn primary" style="width:100%;margin-bottom:8px" ${wasmOk ? '' : 'disabled'}>
+          ${wasmOk ? 'OPEN BUILT-IN DISCORD ▶' : 'CANNOT LAUNCH WITHOUT WORKLET'}
         </button>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+          <button id="selfTestBtn" class="btn" style="font-size:11px;padding:10px">🧪 MIC SELF-TEST</button>
+          <button id="replayTutBtn" class="btn" style="font-size:11px;padding:10px">▶ WATCH TUTORIAL</button>
+        </div>
+      </div>
+
+      <div class="glass-card" style="padding:14px">
+        <div style="font-size:11px;font-weight:900;color:var(--accent);margin-bottom:6px">REQUIRED DISCORD VOICE & VIDEO SETTINGS</div>
+        <div style="font-size:11px;line-height:1.5;color:#cbd5e1">
+          Inside Discord -> User Settings -> Voice & Video:<br/>
+          • Noise Suppression: <strong>None</strong> (disable Krisp)<br/>
+          • Echo Cancellation: <strong>OFF</strong> · Auto Gain Control: <strong>OFF</strong><br/>
+          • Auto Input Sensitivity: <strong>OFF</strong> & slider <strong>all the way LEFT</strong><br/>
+          • Self-test rule: Self-test OK + Discord fails = Discord settings/CSP/dead-track; Self-test fails = platform/mic HAL.
+        </div>
       </div>
     `;
-    (document.getElementById('dcAec') as HTMLInputElement).onchange = async (e) => {
-      this.settings.discord_aec_enabled = (e.target as HTMLInputElement).checked;
-      this.settings = await saveSettings(this.settings);
+
+    const bindSave = () => {
+      this.settings.mic_engine = (document.getElementById('dcEngine') as HTMLSelectElement).value as AppSettings['mic_engine'];
+      this.settings.discord_aec_mode = (document.getElementById('dcAecMode') as HTMLSelectElement).value as AppSettings['discord_aec_mode'];
+      this.settings.force_phone_mic_with_bt = (document.getElementById('dcBtMic') as HTMLInputElement).checked;
+      this.settings.pip_in_call = (document.getElementById('dcPip') as HTMLInputElement).checked;
+      this.settings.allow_clean_on_fail = (document.getElementById('dcAllowClean') as HTMLInputElement).checked;
+      this.settings.force_wasm_fail_debug = (document.getElementById('dcForceWasmFail') as HTMLInputElement).checked;
+      return saveSettings(this.settings).then((s) => { this.settings = s; });
     };
-    const btn = document.getElementById('launchDc') as HTMLButtonElement;
-    btn.onclick = async () => {
+
+    ['dcEngine', 'dcAecMode', 'dcBtMic', 'dcPip', 'dcAllowClean', 'dcForceWasmFail'].forEach((id) => {
+      document.getElementById(id)!.onchange = bindSave;
+    });
+
+    document.getElementById('launchDc')!.onclick = async () => {
       if (!wasmOk) return;
       this.haptic();
       const perm = await this.ensureMicPermission(false);
       if (!perm.mic) return;
+      await bindSave();
+      if (!this.settings.tutorial_seen) {
+        await this.startTutorial(false);
+      } else {
+        await this.launchDiscord();
+      }
+    };
+
+    document.getElementById('selfTestBtn')!.onclick = async () => {
+      this.haptic();
+      const perm = await this.ensureMicPermission(false);
+      if (!perm.mic) return;
+      await bindSave();
       try {
-        await openDiscordWebView(this.wasmB64, this.workletJs);
+        await openSelfTestWebView(this.wasmB64, this.workletJs, this.pcmWorkletJs);
       } catch (e) {
         this.statusBanner = String(e);
         this.renderMain();
       }
+    };
+
+    document.getElementById('replayTutBtn')!.onclick = async () => {
+      this.haptic();
+      await this.startTutorial(true);
     };
   }
 
@@ -692,6 +999,7 @@ class McBoysApp {
   private renderSettings(el: HTMLElement) {
     const d = this.diag;
     const yn = (v?: boolean) => (v ? '<span style="color:#22c55e">YES</span>' : '<span style="color:#ff453a">NO</span>');
+    const cps = d.checkpoints || [];
     el.innerHTML = `
       <div class="glass-card" style="padding:16px">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
@@ -699,40 +1007,55 @@ class McBoysApp {
           <button id="closeSet" class="btn" style="padding:6px 12px">✕</button>
         </div>
         <label style="font-size:11px;color:#aaa">OUTPUT ROUTE</label>
-        <select id="outMode" style="width:100%;padding:9px;margin:4px 0 10px;border-radius:10px;background:#0d131f;border:1px solid #33ffffff;color:#fff">
+        <select id="outMode" style="width:100%;padding:9px;margin:4px 0 4px;border-radius:10px;background:#0d131f;border:1px solid #33ffffff;color:#fff">
           <option value="discord" ${this.settings.output_mode === 'discord' ? 'selected' : ''}>Built-in Discord WebView (Safe, No Speaker)</option>
           <option value="native" ${this.settings.output_mode === 'native' ? 'selected' : ''}>Native Engine (Headphones Only Monitor)</option>
-          <option value="udp" ${this.settings.output_mode === 'udp' ? 'selected' : ''}>Wi-Fi / USB Stream -> PC VB-Cable (UDP)</option>
+          <option value="udp" ${this.settings.output_mode === 'udp' ? 'selected' : ''}>Path C: PC UDP Relay -> MCBoysMic VB-Cable</option>
         </select>
-        <label style="font-size:11px;color:#aaa">PC UDP TARGET (HOST:PORT)</label>
-        <input id="udpTarget" value="${this.settings.udp_target}" style="width:100%;padding:9px;margin:4px 0 10px;border-radius:10px;background:#0d131f;border:1px solid #33ffffff;color:#fff" />
+        <div style="font-size:10.5px;color:#8fa6c2;margin-bottom:10px">Note: Only Built-in Discord WebView and PC Relay send to Discord. Official Discord app on unrooted Android cannot be hooked.</div>
+
+        <label style="font-size:11px;color:#aaa">PC UDP RELAY TARGET (HOST:48720)</label>
+        <div style="display:flex;gap:8px;margin:4px 0 8px">
+          <input id="udpTarget" value="${this.settings.udp_target}" style="flex:1;padding:9px;border-radius:10px;background:#0d131f;border:1px solid #33ffffff;color:#fff" />
+          <button id="discPcBtn" class="btn" style="padding:8px 12px;font-size:11px">DISCOVER PC</button>
+        </div>
+        <label style="font-size:11px;color:#aaa">UDP SEND MODE</label>
+        <select id="udpSendMode" style="width:100%;padding:9px;margin:4px 0 10px;border-radius:10px;background:#0d131f;border:1px solid #33ffffff;color:#fff">
+          <option value="raw" ${this.settings.udp_send_mode === 'raw' ? 'selected' : ''}>RAW (Let PC MCBoysMic run the exact PC DSP)</option>
+          <option value="processed" ${this.settings.udp_send_mode === 'processed' ? 'selected' : ''}>Processed (Run phone DSP before streaming)</option>
+        </select>
+
         <label style="display:flex;gap:8px;align-items:center;margin:8px 0"><input id="setMon" type="checkbox" ${this.settings.monitor_enabled ? 'checked' : ''} /> Monitor on Headphones Only (Headset: ${this.hasHeadset ? 'Plugged' : 'None'})</label>
-        <label style="display:flex;gap:8px;align-items:center;margin:8px 0"><input id="setAec" type="checkbox" ${this.settings.discord_aec_enabled ? 'checked' : ''} /> Discord Echo Cancel (recommended on speaker)</label>
-        <label style="display:flex;gap:8px;align-items:center;margin:8px 0"><input id="setAuto" type="checkbox" ${this.settings.auto_start ? 'checked' : ''} /> Auto-start Native Engine on Launch</label>
         <label style="display:flex;gap:8px;align-items:center;margin:8px 0"><input id="setVolPtd" type="checkbox" ${this.settings.volume_push_to_destroy ? 'checked' : ''} /> Volume-Key Push-to-Destroy (Discord screen)</label>
-        <button id="saveSet" class="btn primary" style="width:100%;margin-top:8px">SAVE SETTINGS</button>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px">
+          <button id="saveSet" class="btn primary">SAVE SETTINGS</button>
+          <button id="resetTutBtn" class="btn">RESET TUTORIAL</button>
+        </div>
       </div>
 
       <div class="glass-card" style="padding:16px">
         <div style="font-size:11px;font-weight:800;color:var(--accent);margin-bottom:8px">3-SECOND MIC + EFFECT TEST (HEADPHONES ONLY)</div>
         <button id="micTestBtn" class="btn primary" style="width:100%" ${this.testingMic ? 'disabled' : ''}>${this.testingMic ? 'RECORDING 3s...' : 'TEST MIC & DSP (3s)'}</button>
         <div id="micTestOut" style="font-size:11.5px;color:#cbd5e1;margin-top:8px">
-          ${this.micTestResult ? `Device: <strong>${this.micTestResult.device_name}</strong> (${this.micTestResult.sample_rate} Hz)<br/>In RMS: ${this.micTestResult.in_rms.toFixed(4)} · Out RMS: ${this.micTestResult.out_rms.toFixed(4)} · Out Peak: ${this.micTestResult.out_peak.toFixed(2)}x<br/>${this.micTestResult.note}` : 'Records 3s through mcboys-dsp and plays back ONLY if wired/BT headphones are plugged in.'}
+          ${this.micTestResult ? `Device: <strong>${this.micTestResult.device_name}</strong> (${this.micTestResult.sample_rate} Hz)<br/>In RMS: ${this.micTestResult.in_rms.toFixed(4)} · Out RMS: ${this.micTestResult.out_rms.toFixed(4)} · Out Peak: ${this.micTestResult.out_peak.toFixed(2)}x<br/>${this.micTestResult.note}` : 'Records 3s through Oboe Unprocessed -> mcboys-dsp and plays back ONLY if wired/BT headphones are plugged in.'}
         </div>
       </div>
 
       <div class="glass-card" style="padding:16px">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-          <span style="font-size:11px;font-weight:800;color:var(--accent)">ON-DEVICE DIAGNOSTICS</span>
+          <span style="font-size:11px;font-weight:800;color:var(--accent)">16-CHECKPOINT MIC PIPELINE</span>
           <button id="diagRefBtn" class="btn" style="padding:4px 10px;font-size:11px">REFRESH</button>
         </div>
-        <div style="font-size:11px;line-height:1.6;color:#d6e3f3">
+        <div style="font-size:11px;line-height:1.55;color:#d6e3f3">
           RECORD_AUDIO: ${yn(d.record_audio_granted)} · OVERLAY: ${yn(d.overlay_granted)} · FGS: ${yn(d.fgs_running)}<br/>
-          WebView: <strong>${d.webview_version || '?'}</strong> · Hook: ${yn(d.hook_injected)} · GUM calls: <strong>${d.gum_count ?? 0}</strong><br/>
-          AudioCtx: <strong>${d.audio_ctx_state || '?'}</strong> · WASM: ${yn(d.wasm_ready)} · Worklet: ${yn(d.worklet_ready)}<br/>
-          In RMS: <strong>${(d.input_rms ?? 0).toFixed(3)}</strong> · Out RMS: <strong>${(d.output_rms ?? 0).toFixed(3)}</strong><br/>
+          WebView: <strong>${d.webview_version || '?'}</strong> · Tier: <strong>${d.active_tier || 'none'}</strong> · AEC: <strong>${d.aec_status || 'auto'}</strong><br/>
+          Input Device: <strong>${d.active_input_device || this.activeInputRoute}</strong><br/>
+          In RMS: <strong>${(d.input_rms ?? 0).toFixed(4)}</strong> · Out RMS: <strong>${(d.output_rms ?? 0).toFixed(4)}</strong> · Lat: <strong>${Math.round(d.pipeline_latency_ms ?? 0)}ms</strong><br/>
           Last Error: <span style="color:#ff8a80">${d.last_error || 'none'}</span>
         </div>
+        ${cps.length ? `<div style="margin-top:8px;max-height:160px;overflow:auto;font-family:monospace;font-size:10px;background:#070b12;padding:8px;border-radius:10px">
+          ${cps.map((cp) => `<div style="color:${cp.state === 'OK' ? '#4ade80' : cp.state === 'FAIL' ? '#f87171' : '#94a3b8'}">${cp.id} ${cp.state === 'OK' ? '●' : cp.state === 'FAIL' ? '✕' : '○'} ${cp.title}${cp.reason ? ` (${cp.reason})` : ''}</div>`).join('')}
+        </div>` : ''}
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px">
           <button id="diagCopy" class="btn">COPY LOG</button>
           <button id="diagPerm" class="btn">APP SETTINGS</button>
@@ -741,6 +1064,25 @@ class McBoysApp {
     `;
 
     document.getElementById('closeSet')!.onclick = () => { this.showSettingsSheet = false; this.renderTab(); };
+    document.getElementById('discPcBtn')!.onclick = async () => {
+      const btn = document.getElementById('discPcBtn') as HTMLButtonElement;
+      btn.textContent = 'SCANNING...';
+      try {
+        const found = await discoverPcRelay();
+        (document.getElementById('udpTarget') as HTMLInputElement).value = found;
+        this.settings.udp_target = found;
+        this.statusBanner = `Found PC MCBoysMic relay at ${found}`;
+      } catch (e) {
+        this.statusBanner = String(e);
+      } finally {
+        btn.textContent = 'DISCOVER PC';
+      }
+    };
+    document.getElementById('resetTutBtn')!.onclick = async () => {
+      this.settings = await resetTutorialSeen();
+      this.statusBanner = 'Tutorial flag reset — next launch of Built-in Discord will replay tutorial.';
+      this.renderMain();
+    };
     document.getElementById('saveSet')!.onclick = async () => {
       const nextMon = (document.getElementById('setMon') as HTMLInputElement).checked;
       if (nextMon && !this.hasHeadset) {
@@ -748,9 +1090,8 @@ class McBoysApp {
       }
       this.settings.output_mode = (document.getElementById('outMode') as HTMLSelectElement).value as AppSettings['output_mode'];
       this.settings.udp_target = (document.getElementById('udpTarget') as HTMLInputElement).value;
+      this.settings.udp_send_mode = (document.getElementById('udpSendMode') as HTMLSelectElement).value as 'raw' | 'processed';
       this.settings.monitor_enabled = nextMon;
-      this.settings.discord_aec_enabled = (document.getElementById('setAec') as HTMLInputElement).checked;
-      this.settings.auto_start = (document.getElementById('setAuto') as HTMLInputElement).checked;
       this.settings.volume_push_to_destroy = (document.getElementById('setVolPtd') as HTMLInputElement).checked;
       this.settings = await saveSettings(this.settings);
       this.showSettingsSheet = false;

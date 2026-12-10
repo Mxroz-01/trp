@@ -632,6 +632,13 @@ pub unsafe extern "C" fn dsp_last_peak(ptr: *mut McBoysRack) -> f32 {
     if ptr.is_null() { 0.0 } else { (&*ptr).last_out_peak }
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn dsp_reset(ptr: *mut McBoysRack) {
+    if !ptr.is_null() {
+        (&mut *ptr).reset();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -721,6 +728,86 @@ mod tests {
                 assert!(pk > 0.1 && pk.is_finite(), "Preset {} failed pk={}", i % 6, pk);
                 dsp_free(ptr);
             }
+        }
+    }
+
+    #[test]
+    fn ten_second_presets_48k_and_44k_are_finite_and_bypass_is_bit_exact() {
+        for sr in [48_000.0f32, 44_100.0f32] {
+            let n = (sr as usize) * 10;
+            let mut rng: u32 = 0x1234_5678;
+            let mut src = Vec::with_capacity(n);
+            for i in 0..n {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                let w = ((rng & 0xFFFF) as f32 / 32768.0 - 1.0) * 0.25;
+                // Alternating speech-like bursts and silence windows
+                let burst = if (i / (sr as usize / 2)) % 2 == 0 { 1.0 } else { 0.0 };
+                src.push(w * burst);
+            }
+
+            // Bit-exact passthrough when fx_enabled = false
+            let mut bypass_rack = McBoysRack::new_boxed(sr);
+            bypass_rack.params.fx_enabled = false;
+            let mut bypass_buf = src.clone();
+            bypass_rack.process_in_place(&mut bypass_buf);
+            assert_eq!(bypass_buf, src, "fx_enabled=false must be bit-exact passthrough at {sr}Hz");
+
+            // All 6 presets over 10s of noise + silence bursts
+            for preset in 0..=5 {
+                let mut rack = McBoysRack::new_boxed(sr);
+                rack.params = RackParams::preset(preset);
+                let mut buf = src.clone();
+                for block in buf.chunks_mut(128) {
+                    rack.process_in_place(block);
+                }
+                for (idx, &s) in buf.iter().enumerate() {
+                    assert!(s.is_finite(), "Non-finite sample at sr={sr}, preset={preset}, idx={idx}: {s}");
+                }
+                let (rms, peak) = rms_and_peak(&buf);
+                assert!(rms > 0.05 && peak > 0.5, "Preset {preset} at {sr}Hz too quiet: rms={rms} peak={peak}");
+            }
+        }
+    }
+
+    #[test]
+    fn pink_noise_minus_20dbfs_loudness_presets() {
+        // Deterministic Paul Kellet pink noise scaled to -20 dBFS (RMS = 0.1)
+        let n = 48_000usize;
+        let mut rng: u32 = 0xCAFE_BABE;
+        let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6) = (0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let mut raw = Vec::with_capacity(n);
+        for _ in 0..n {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            let white = (rng as f32 / u32::MAX as f32) * 2.0 - 1.0;
+            b0 = 0.99886 * b0 + white * 0.0555179;
+            b1 = 0.99332 * b1 + white * 0.0750759;
+            b2 = 0.96900 * b2 + white * 0.1538520;
+            b3 = 0.86650 * b3 + white * 0.3104856;
+            b4 = 0.55000 * b4 + white * 0.5329522;
+            b5 = -0.7616 * b5 - white * 0.0168980;
+            let pink = b0 + b1 + b2 + b3 + b4 + b5 + b6 + white * 0.5362;
+            b6 = white * 0.115926;
+            raw.push(pink * 0.11);
+        }
+        let (raw_rms, _) = rms_and_peak(&raw);
+        let scale = 0.1f32 / raw_rms.max(1e-6);
+        for s in &mut raw {
+            *s *= scale;
+        }
+        for preset in 0..=5 {
+            let mut rack = McBoysRack::new_boxed(48_000.0);
+            rack.params = RackParams::preset(preset);
+            let mut buf = raw.clone();
+            for block in buf.chunks_mut(128) {
+                rack.process_in_place(block);
+            }
+            let (out_rms, out_peak) = rms_and_peak(&buf);
+            assert!(out_rms.is_finite() && out_peak.is_finite());
+            assert!(out_rms > 0.25, "Preset {preset} pink RMS {out_rms} did not amplify -20 dBFS input");
         }
     }
 }

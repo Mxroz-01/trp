@@ -104,6 +104,7 @@ class PermissionActivity : Activity() {
         val hasOverlay = Settings.canDrawOverlays(this)
         val permDenied = !hasMic && !ActivityCompat.shouldShowRequestPermissionRationale(this, Manifest.permission.RECORD_AUDIO)
 
+        TRPLog.setCp("CP1", if (hasMic) "OK" else "FAIL", if (hasMic) "Granted" else if (permDenied) "Permanently denied" else "Denied")
         TRPLog.record("INFO", "Permission result: mic=$hasMic notif=$hasNotif overlay=$hasOverlay deniedForever=$permDenied")
         try {
             McBoysBridge.nativePermissionResult(hasMic, hasNotif, hasOverlay, permDenied)
