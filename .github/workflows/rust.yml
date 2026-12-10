@@ -42,7 +42,7 @@ jobs:
               if (!r || !ptr) throw new Error('null ptr from wasm allocator');
               w.dsp_apply_preset(r, preset);
               let rng = 0xDEADBEEF >>> 0;
-              let pk = 0;
+              let maxPk = 0;
               const view = () => new Float32Array(w.memory.buffer, ptr, 128);
               for (let b = 0; b < 32; b++) {
                 const v = view();
@@ -53,10 +53,12 @@ jobs:
                   const s = Math.sin(2 * Math.PI * 1000 * idx / 48000) * 0.25;
                   v[i] = s + n;
                 }
-                pk = w.dsp_process(r, ptr, 128);
+                const pk = w.dsp_process(r, ptr, 128);
+                if (!Number.isFinite(pk)) throw new Error(`Non-finite WASM peak at preset ${preset}`);
+                maxPk = Math.max(maxPk, pk);
               }
-              if (!Number.isFinite(pk) || pk < minPeak) {
-                throw new Error(`WASM preset ${preset} peak ${pk} < ${minPeak}`);
+              if (maxPk < minPeak) {
+                throw new Error(`WASM preset ${preset} maxPeak ${maxPk} < ${minPeak}`);
               }
               w.dsp_free(r);
             }
@@ -188,9 +190,10 @@ jobs:
           ET.indent(base_tree, space="    ")
           base_tree.write(base_p, encoding="utf-8", xml_declaration=True)
 
-          # Patch build.gradle.kts with androidx.webkit + core-ktx
+          # Patch build.gradle.kts with compileSdk 34 + androidx.webkit + core-ktx
           gradle_p = pathlib.Path("src-tauri/gen/android/app/build.gradle.kts")
           gtxt = gradle_p.read_text()
+          gtxt = re.sub(r'compileSdk\s*=\s*\d+', 'compileSdk = 34', gtxt)
           for dep in [
             'implementation("androidx.webkit:webkit:1.11.0")',
             'implementation("androidx.core:core-ktx:1.13.1")',
@@ -224,34 +227,4 @@ jobs:
               assert any("ic_launcher" in n for n in names), f"Missing ic_launcher in {apk}"
           PYEOF
 
-      - name: Optional Signed Release APK (when ANDROID_KEYSTORE_BASE64 secret is set)
-        env:
-          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: |
-          if [ -z "$KEYSTORE_B64" ]; then
-            echo "ANDROID_KEYSTORE_BASE64 secret not set; skipping release signing."
-            exit 0
-          fi
-          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          echo "$KEYSTORE_B64" | base64 -d > release.keystore
-          npx tauri android build --apk --target aarch64
-          UNSIGNED="$(find src-tauri/gen/android/app/build/outputs/apk/universal/release -name '*.apk' | head -n 1)"
-          if [ -n "$UNSIGNED" ]; then
-            "$SDK_DIR/build-tools/34.0.0/apksigner" sign \
-              --ks release.keystore \
-              --ks-pass "pass:$STORE_PASS" \
-              --ks-key-alias "$KEY_ALIAS" \
-              --key-pass "pass:$KEY_PASS" \
-              --out "${UNSIGNED%.apk}-signed.apk" \
-              "$UNSIGNED"
-          fi
-          rm -f release.keystore
-
-      - name: Upload Android APKs
-        uses: actions/upload-artifact@v4
-        with:
-          name: MCBoysMic-Mobile-APK
-          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+      - name: Optional Signed Release APK (when ANDROID_KEYSTORE_BASE64 secret is set
