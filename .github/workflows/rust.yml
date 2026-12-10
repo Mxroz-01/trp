@@ -175,7 +175,7 @@ jobs:
           ov_app = ov_root.find("application")
           base_app.set(ANDROID + "icon", "@mipmap/ic_launcher")
           base_app.set(ANDROID + "roundIcon", "@mipmap/ic_launcher_round")
-          base_app.set(ANDROID + "extractNativeLibs", "true")
+          
 
           for tag in ("service", "activity"):
             existing_names = {
