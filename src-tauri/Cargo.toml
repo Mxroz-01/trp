@@ -1,0 +1,26 @@
+[package]
+name = "mcboys-mic-mobile"
+version = "1.0.0"
+edition = "2021"
+
+[lib]
+name = "mcboys_mic_mobile_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+cpal = "0.15"
+ringbuf = "0.4"
+parking_lot = "0.12"
+rusqlite = { version = "0.32", features = ["bundled"] }
+mcboys-dsp = { path = "../crates/mcboys-dsp" }
+mcboys-overlay = { path = "../crates/mcboys-overlay" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+oboe = { version = "0.6", features = ["shared-stdcxx"] }

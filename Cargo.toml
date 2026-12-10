@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mcboys-dsp",
+    "crates/mcboys-overlay",
+    "src-tauri",
+]
+
+[profile.release]
+panic = "abort"
+lto = true
